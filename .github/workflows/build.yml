@@ -16,7 +16,7 @@ jobs:
       - name: Siapkan Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Bungkus HTML ke Proyek iOS Otomatis
         run: |
@@ -25,14 +25,15 @@ jobs:
           cp *.css www/ 2>/dev/null || true
           cp *.js www/ 2>/dev/null || true
           npm init -y
-          npm install @capacitor/core @capacitor/cli @capacitor/ios
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/ios@6
           npx cap init "AplikasiSaya" "com.aplikasi.saya" --web-dir=www
-          npx cap add ios
+          npx cap add ios || true
+          sed -i '' "s/platform :ios, '.*'/platform :ios, '15.0'/g" ios/App/Podfile
           npx cap sync ios
 
       - name: Compile ke File IPA
         run: |
-          xcodebuild -project ios/App/App.xcodeproj \
+          xcodebuild -workspace ios/App/App.xcworkspace \
             -scheme App \
             -configuration Release \
             -sdk iphoneos \
