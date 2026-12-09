@@ -25,10 +25,9 @@ jobs:
           cp *.css www/ 2>/dev/null || true
           cp *.js www/ 2>/dev/null || true
           npm init -y
-          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/ios@6
+          npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/ios@7
           npx cap init "AplikasiSaya" "com.aplikasi.saya" --web-dir=www
-          npx cap add ios || true
-          sed -i '' "s/platform :ios, '.*'/platform :ios, '15.0'/g" ios/App/Podfile
+          npx cap add ios
           npx cap sync ios
 
       - name: Compile ke File IPA
@@ -37,11 +36,15 @@ jobs:
             -scheme App \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
             CODE_SIGNING_ALLOWED=NO \
-            CONFIGURATION_BUILD_DIR=build \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build_output" \
             build
           mkdir -p Payload
-          cp -r ios/App/build/App.app Payload/
+          cp -r "$PWD/build_output/App.app" Payload/
           zip -r App.ipa Payload
 
       - name: Simpan Hasil IPA
