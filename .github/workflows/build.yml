@@ -1,54 +1,115 @@
-name: Build HTML ke IPA
+
+name: Build HTML ke IPA BangunGO
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
+  push:
+    branches:
+      - main
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    name: Build BangunGO iOS
+    runs-on: macos-latest
 
     steps:
-      - name: Ambil File HTML
+      # 1. Ambil source code repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Siapkan Node.js
+      # 2. Install Node.js
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
 
-      - name: Bungkus HTML ke Proyek iOS Otomatis
+      # 3. Persiapkan folder web
+      - name: Prepare HTML Assets
+        shell: bash
         run: |
+          set -e
+
           mkdir -p www
-          cp *.html www/ 2>/dev/null || true
-          cp *.css www/ 2>/dev/null || true
-          cp *.js www/ 2>/dev/null || true
+
+          # Cari HTML utama
+          if [ -f "index.html" ]; then
+            HTML_FILE="index.html"
+          else
+            HTML_FILE=$(find . -maxdepth 1 \
+              -type f -iname "*.html" \
+              ! -path "./www/*" | sort | head -n 1)
+          fi
+
+          if [ -z "$HTML_FILE" ]; then
+            echo "ERROR: File HTML utama tidak ditemukan!"
+            exit 1
+          fi
+
+          echo "HTML utama: $HTML_FILE"
+
+          # Salin sebagai index.html
+          cp "$HTML_FILE" www/index.html
+
+          # Salin aset pendukung jika tersedia
+          for folder in assets css js images img fonts; do
+            if [ -d "$folder" ]; then
+              cp -R "$folder" www/
+            fi
+          done
+
+          # Salin file pendukung di root
+          for file in *.css *.js *.png *.jpg *.jpeg *.svg *.ico *.webp; do
+            if [ -f "$file" ]; then
+              cp "$file" www/
+            fi
+          done
+
+          # Validasi
+          test -f www/index.html
+
+          echo "Persiapan HTML berhasil!"
+          ls -lah www
+
+      # 4. Install Capacitor
+      - name: Install Capacitor
+        run: |
           npm init -y
           npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/ios@7
-          npx cap init "AplikasiSaya" "com.aplikasi.saya" --web-dir=www
+
+      # 5. Inisialisasi Capacitor
+      - name: Initialize Capacitor
+        run: |
+          npx cap init "BangunGO E-Absensi" "com.suksesbangungroup.bangungo" --web-dir=www
+
+      # 6. Tambahkan platform iOS
+      - name: Add iOS Platform
+        run: |
           npx cap add ios
+
+      # 7. Sinkronisasi
+      - name: Sync iOS
+        run: |
           npx cap sync ios
 
-      - name: Compile ke File IPA
+      # 8. Build aplikasi iOS
+      - name: Build iOS App
         run: |
-          xcodebuild -workspace ios/App/App.xcworkspace \
+          xcodebuild \
+            -project ios/App/App.xcodeproj \
             -scheme App \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            CONFIGURATION_BUILD_DIR="$PWD/build_output" \
             build
-          mkdir -p Payload
-          cp -r "$PWD/build_output/App.app" Payload/
-          zip -r App.ipa Payload
 
-      - name: Simpan Hasil IPA
+      # 9. Simpan hasil build
+      - name: Upload iOS Build
         uses: actions/upload-artifact@v4
         with:
-          name: hasil-ipa
-          path: App.ipa
+          name: BangunGO-iOS-Build
+          path: build/Build/Products/Release-iphoneos/
+
