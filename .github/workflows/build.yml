@@ -1,5 +1,5 @@
 
-name: Build HTML ke IPA BangunGO
+name: Build BangunGO iOS IPA
 
 on:
   workflow_dispatch:
@@ -7,94 +7,110 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build BangunGO iOS
-    runs-on: macos-latest
+    runs-on: macos-15-intel
+    timeout-minutes: 45
 
     steps:
-      # 1. Ambil source code repository
+      # 1. Mengambil source code
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Install Node.js
+      # 2. Menyiapkan Node.js
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: package-lock.json
 
-      # 3. Persiapkan folder web
-      - name: Prepare HTML Assets
+      # 3. Menyiapkan HTML aplikasi
+      - name: Prepare BangunGO HTML
         shell: bash
         run: |
           set -e
 
           mkdir -p www
 
-          # Cari HTML utama
+          echo "Mencari file HTML utama..."
+
           if [ -f "index.html" ]; then
             HTML_FILE="index.html"
           else
             HTML_FILE=$(find . -maxdepth 1 \
               -type f -iname "*.html" \
-              ! -path "./www/*" | sort | head -n 1)
+              | sort | head -n 1)
           fi
 
           if [ -z "$HTML_FILE" ]; then
-            echo "ERROR: File HTML utama tidak ditemukan!"
+            echo "ERROR: File HTML tidak ditemukan!"
             exit 1
           fi
 
-          echo "HTML utama: $HTML_FILE"
+          echo "File utama: $HTML_FILE"
 
-          # Salin sebagai index.html
           cp "$HTML_FILE" www/index.html
 
-          # Salin aset pendukung jika tersedia
+          # Menyalin aset pendukung
           for folder in assets css js images img fonts; do
             if [ -d "$folder" ]; then
               cp -R "$folder" www/
             fi
           done
 
-          # Salin file pendukung di root
+          # Menyalin file CSS, JS, dan gambar di folder utama
+          shopt -s nullglob
+
           for file in *.css *.js *.png *.jpg *.jpeg *.svg *.ico *.webp; do
             if [ -f "$file" ]; then
               cp "$file" www/
             fi
           done
 
-          # Validasi
           test -f www/index.html
 
-          echo "Persiapan HTML berhasil!"
+          echo "HTML berhasil disiapkan."
           ls -lah www
 
-      # 4. Install Capacitor
+      # 4. Menginstal Capacitor
       - name: Install Capacitor
         run: |
           npm init -y
-          npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/ios@7
 
-      # 5. Inisialisasi Capacitor
-      - name: Initialize Capacitor
+          npm install \
+            @capacitor/core@7 \
+            @capacitor/cli@7 \
+            @capacitor/ios@7 \
+            --no-audit --no-fund
+
+      # 5. Konfigurasi aplikasi
+      - name: Configure Capacitor
         run: |
-          npx cap init "BangunGO E-Absensi" "com.suksesbangungroup.bangungo" --web-dir=www
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.suksesbangungroup.bangungo",
+            "appName": "BangunGO E-Absensi",
+            "webDir": "www"
+          }
+          EOF
 
-      # 6. Tambahkan platform iOS
+      # 6. Menambahkan platform iOS
       - name: Add iOS Platform
         run: |
-          npx cap add ios
+          if [ ! -d "ios/App/App.xcodeproj" ]; then
+            npx cap add ios
+          fi
 
-      # 7. Sinkronisasi
-      - name: Sync iOS
+      # 7. Sinkronisasi aplikasi
+      - name: Sync Capacitor
         run: |
           npx cap sync ios
 
-      # 8. Build aplikasi iOS
-      - name: Build iOS App
+      # 8. Build menggunakan Xcode
+      - name: Build iOS
         run: |
           xcodebuild \
             -project ios/App/App.xcodeproj \
@@ -106,10 +122,41 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
 
-      # 9. Simpan hasil build
-      - name: Upload iOS Build
+      # 9. Membuat paket IPA tanpa signing
+      - name: Package Unsigned IPA
+        run: |
+          set -e
+
+          APP_PATH="build/Build/Products/Release-iphoneos/App.app"
+
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: App.app tidak ditemukan!"
+            exit 1
+          fi
+
+          mkdir -p ipa/Payload
+
+          cp -R "$APP_PATH" ipa/Payload/
+
+          cd ipa
+          zip -r ../BangunGO-unsigned.ipa Payload
+
+          echo "IPA berhasil dibuat."
+
+      # 10. Upload hasil build
+      - name: Upload BangunGO IPA
         uses: actions/upload-artifact@v4
         with:
-          name: BangunGO-iOS-Build
-          path: build/Build/Products/Release-iphoneos/
+          name: BangunGO-iOS-IPA
+          path: BangunGO-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
 
+      # 11. Upload aplikasi hasil build
+      - name: Upload iOS App
+        uses: actions/upload-artifact@v4
+        with:
+          name: BangunGO-iOS-App
+          path: build/Build/Products/Release-iphoneos/App.app
+          if-no-files-found: error
+          retention-days: 14
