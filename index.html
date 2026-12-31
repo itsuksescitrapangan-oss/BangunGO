@@ -151,7 +151,7 @@
     <!-- Firebase SDK Modular & Aplikasi Utama -->
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
-        import { getFirestore, collection, doc, setDoc, updateDoc, deleteDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+        import { getFirestore, initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
         // ==========================================
         // KONFIGURASI FIREBASE SUKSES BANGUN GROUP
@@ -170,7 +170,21 @@
 
         try {
             const app = initializeApp(firebaseConfig);
-            db = getFirestore(app);
+            // Cache persisten Firestore mengurangi pengambilan ulang dokumen yang sudah
+            // tersimpan di perangkat dan membantu pembacaan saat koneksi terputus.
+            // Multi-tab manager mencegah setiap tab membuat cache/pemrosesan terpisah.
+            try {
+                db = initializeFirestore(app, {
+                    localCache: persistentLocalCache({
+                        tabManager: persistentMultipleTabManager()
+                    })
+                });
+            } catch (persistenceError) {
+                // Fallback kompatibel bila browser tidak mendukung persistence,
+                // storage penuh, atau Firestore sudah pernah diinisialisasi.
+                console.warn('Cache persisten Firestore tidak tersedia; memakai Firestore standar:', persistenceError);
+                db = getFirestore(app);
+            }
             cloudSyncEnabled = true;
         } catch (err) {
             cloudSyncEnabled = false;
@@ -1352,8 +1366,9 @@
         function getActiveAttendanceForUser(nik, userObj = null, nowObj = new Date()) {
             const todayStr = getLocalDateStr(nowObj);
             const yesterdayStr = getPreviousDateStr(todayStr);
-            const todayRecord = dbAttendance.find(a => a.nik === nik && a.date === todayStr) || null;
-            const yesterdayRecord = dbAttendance.find(a => a.nik === nik && a.date === yesterdayStr) || null;
+            const normalizedNik = String(nik || '').trim().toUpperCase();
+            const todayRecord = dbAttendance.find(a => String(a.nik || '').trim().toUpperCase() === normalizedNik && String(a.date || '').slice(0, 10) === todayStr) || null;
+            const yesterdayRecord = dbAttendance.find(a => String(a.nik || '').trim().toUpperCase() === normalizedNik && String(a.date || '').slice(0, 10) === yesterdayStr) || null;
 
             if (yesterdayRecord && yesterdayRecord.clockIn && !yesterdayRecord.clockOut && isNightShiftRecord(yesterdayRecord, userObj)) {
                 return {
@@ -1413,7 +1428,7 @@
                 return {
                     categoryLabel: 'Direktur PT IMT', isStaffApplicant: true,
                     requiresSpv: false, spvApproverRoles: [], spvAcknowledgeRoles: [], spvTitle: '-',
-                    requiresHrd: false, requiresGm: true, gmApproverRoles: ['direktur'], gmLabel: 'Direktur', gmMode: 'approval'
+                    requiresHrd: false, requiresGm: true, gmApproverRoles: ['direktur', 'gm'], gmLabel: 'Direktur', gmMode: 'approval'
                 };
             }
             const isHrdApplicant = ['staff_hrd', 'hrd'].includes(r);
@@ -1435,9 +1450,9 @@
             if (meta.group === 'Divisi HRGA & Legal' && !isHrdApplicant) supRole = 'spv_hrga';
             const supervisorLabel = meta.supervisorLabel || (supRole === 'finance_mgr' ? 'Finance Accounting and Tax Manager' : (supRole === 'kepala_gudang' ? 'Kepala Gudang' : (supRole === 'kepala_batching_plant' ? 'Kepala Batching Plant' : (supRole === 'kepala_klinik' ? 'Kepala Klinik' : 'SPV/Kepala Divisi'))));
             return {
-                categoryLabel: `${meta.label} → ${supervisorLabel} → HRD`, isStaffApplicant: true,
+                categoryLabel: `${meta.label} → ${supervisorLabel} → HRD → GM`, isStaffApplicant: true,
                 requiresSpv: true, spvApproverRoles: [supRole], spvAcknowledgeRoles: [], spvTitle: supervisorLabel,
-                requiresHrd: true, requiresGm: false, gmApproverRoles: [], gmLabel: 'General Manager', gmMode: 'none'
+                requiresHrd: true, requiresGm: true, gmApproverRoles: ['gm'], gmLabel: 'General Manager', gmMode: 'approval'
             };
         }
 
@@ -2171,6 +2186,77 @@
             }
         }
 
+        // Absensi selalu disimpan ke cache lokal terlebih dahulu. Jika jaringan putus,
+        // ID dokumen dimasukkan ke antrean agar tidak meminta karyawan absen ulang.
+        const PENDING_ATTENDANCE_SYNC_KEY = 'sb_pending_attendance_sync_v1';
+        const attendanceSyncInFlight = new Set();
+        function getPendingAttendanceIds() {
+            try {
+                const value = JSON.parse(localStorage.getItem(PENDING_ATTENDANCE_SYNC_KEY) || '[]');
+                return Array.isArray(value) ? [...new Set(value.map(String))] : [];
+            } catch (e) { return []; }
+        }
+        function setPendingAttendanceIds(ids) {
+            try { localStorage.setItem(PENDING_ATTENDANCE_SYNC_KEY, JSON.stringify([...new Set(ids.map(String))])); }
+            catch (e) { console.warn('Antrean sinkronisasi absensi tidak dapat disimpan:', e); }
+        }
+        function updateLocalAttendanceRecord(record) {
+            const key = String(record.id || `${record.nik}_${record.date}`);
+            const idx = dbAttendance.findIndex(a => String(a.id || `${a.nik}_${a.date}`) === key || (String(a.nik || '').toUpperCase() === String(record.nik || '').toUpperCase() && String(a.date || '').slice(0,10) === String(record.date || '').slice(0,10)));
+            if (idx >= 0) dbAttendance[idx] = { ...dbAttendance[idx], ...record };
+            else dbAttendance.push(record);
+            savePersistedAttendance(dbAttendance);
+            return key;
+        }
+        // Mode online-only: tidak pernah membuat catatan absensi lokal/antrean baru.
+        // Catatan baru hanya dianggap berhasil setelah Firestore mengonfirmasi setDoc.
+        const attendanceSubmitInFlight = new Set();
+        async function readAttendanceFromServer(docId) {
+            if (navigator.onLine === false || !cloudSyncEnabled || !db) {
+                throw new Error('Koneksi internet/Firebase tidak tersedia. Absensi hanya dapat dilakukan saat online.');
+            }
+            const snap = await getDoc(doc(db, 'attendance', docId), { source: 'server' });
+            if (!snap.exists()) return null;
+            const data = snap.data() || {};
+            return { ...data, id: data.id || snap.id, nik: data.nik || data.employeeNik || data.employeeNIK || data.NIK || data.employeeId || '', date: data.date || data.attendanceDate || data.tanggal || '' };
+        }
+        async function saveAttendanceOnlineOnly(record) {
+            const docId = String(record.id || `${record.nik}_${record.date}`);
+            if (navigator.onLine === false || !cloudSyncEnabled || !db) {
+                throw new Error('Internet terputus. Absensi tidak dikirim. Silakan sambungkan internet lalu coba kembali.');
+            }
+            if (attendanceSubmitInFlight.has(docId)) {
+                throw new Error('Pengiriman absensi sedang diproses. Jangan tekan tombol berulang kali.');
+            }
+            attendanceSubmitInFlight.add(docId);
+            try {
+                await setDoc(doc(db, 'attendance', docId), { ...record, id: docId });
+                updateLocalAttendanceRecord({ ...record, id: docId });
+                setPendingAttendanceIds(getPendingAttendanceIds().filter(id => id !== docId));
+                return { synced: true, queued: false };
+            } finally {
+                attendanceSubmitInFlight.delete(docId);
+            }
+        }
+        async function flushPendingAttendanceSync() {
+            if (navigator.onLine === false || !cloudSyncEnabled || !db) return;
+            for (const docId of getPendingAttendanceIds()) {
+                if (attendanceSyncInFlight.has(docId)) continue;
+                const record = dbAttendance.find(a => String(a.id || `${a.nik}_${a.date}`) === docId);
+                if (!record) continue;
+                attendanceSyncInFlight.add(docId);
+                try {
+                    const ok = await safeSetDoc('attendance', docId, record);
+                    if (ok) setPendingAttendanceIds(getPendingAttendanceIds().filter(id => id !== docId));
+                } finally {
+                    attendanceSyncInFlight.delete(docId);
+                }
+            }
+        }
+        window.addEventListener('online', () => { flushPendingAttendanceSync(); });
+        // Saat aplikasi dibuka kembali dalam keadaan online, kirim antrean lokal yang tertunda.
+        setTimeout(() => { flushPendingAttendanceSync(); }, 1500);
+
         async function safeUpdateDoc(colName, docId, payload) {
             if (!cloudSyncEnabled || !db) return false;
             try {
@@ -2223,6 +2309,7 @@
             });
         }
 
+        let cloudRenderQueued = false;
         function requestCloudRender() {
             if (isRenderingView) return;
             if (isUserActivelyEditingAdmin()) {
@@ -2230,7 +2317,17 @@
                 return;
             }
             deferredCloudRender = false;
-            render();
+            if (cloudRenderQueued) return;
+            cloudRenderQueued = true;
+            window.setTimeout(() => {
+                cloudRenderQueued = false;
+                if (isRenderingView) return;
+                if (isUserActivelyEditingAdmin()) {
+                    deferredCloudRender = true;
+                    return;
+                }
+                render();
+            }, 80);
         }
 
         // Jalankan render tertunda setelah pengguna selesai mengisi kolom.
@@ -2242,7 +2339,7 @@
 
         if (cloudSyncEnabled && db) {
             try {
-                onSnapshot(collection(db, "users"), { includeMetadataChanges: true }, (snapshot) => {
+                onSnapshot(collection(db, "users"), (snapshot) => {
                     const cloudList = [];
                     snapshot.forEach(docSnap => {
                         const rawDoc = docSnap.data() || {};
@@ -2346,6 +2443,16 @@
                         });
                     });
                     if (list.length > 0) {
+                        // Jangan sampai snapshot server yang datang lebih dahulu menimpa
+                        // absensi offline yang masih menunggu sinkronisasi.
+                        const pendingIds = new Set(getPendingAttendanceIds());
+                        const pendingLocalRecords = dbAttendance.filter(record => pendingIds.has(String(record.id || `${record.nik}_${record.date}`)));
+                        for (const pendingRecord of pendingLocalRecords) {
+                            const pendingId = String(pendingRecord.id || `${pendingRecord.nik}_${pendingRecord.date}`);
+                            const existingAt = list.findIndex(record => String(record.id || `${record.nik}_${record.date}`) === pendingId);
+                            if (existingAt >= 0) list[existingAt] = pendingRecord;
+                            else list.push(pendingRecord);
+                        }
                         dbAttendance = list;
                         savePersistedAttendance(list);
                     } else if (!snapshot.metadata?.fromCache && dbAttendance.length === 0) {
@@ -2670,7 +2777,7 @@
                                 ${canApproveLeaves ? `
                                 <button type="button" data-tab="approvals" onclick="switchTab('approvals')" class="py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap transition flex items-center gap-2 shrink-0 cursor-pointer ${activeTab === 'approvals' ? 'bg-white text-blue-950 shadow-md' : 'text-blue-100 hover:bg-white/10 hover:text-white'}">
                                     <i class="fa-solid fa-clipboard-check ${activeTab === 'approvals' ? 'text-blue-600' : ''}"></i>
-                                    <span>Persetujuan Cuti</span>
+                                    <span>Persetujuan Cuti / Lembur</span>
                                 </button>` : ''}
                                 ${isSuperAdmin ? `
                                 <button type="button" data-tab="recap" onclick="switchTab('recap')" class="py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap transition flex items-center gap-2 shrink-0 cursor-pointer ${activeTab === 'recap' ? 'bg-white text-blue-950 shadow-md' : 'text-blue-100 hover:bg-white/10 hover:text-white'}">
@@ -3424,7 +3531,7 @@
             }
 
             try {
-                const options = new window.faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.20 });
+                const options = new window.faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.25 });
                 const detection = await window.faceapi.detectSingleFace(sourceEl, options)
                     .withFaceLandmarks()
                     .withFaceDescriptor();
@@ -3499,7 +3606,7 @@
                 }
 
                 if (faceScanLoopActive && token === cameraStartToken) {
-                    faceScanTimer = setTimeout(scanStep, 300);
+                    faceScanTimer = setTimeout(scanStep, 700);
                 }
             };
             scanStep();
@@ -3521,9 +3628,34 @@
             }
         };
 
-        window.openAttendanceModal = function(mode) {
+        window.openAttendanceModal = async function(mode) {
             if (!currentUser) return;
             currentMode = mode === 'out' ? 'out' : 'in';
+            if (navigator.onLine === false || !cloudSyncEnabled || !db) {
+                showToast('Internet tidak tersedia. Absensi hanya dapat dilakukan saat online.', 'warning');
+                return;
+            }
+            if (currentMode === 'in') {
+                const todayKey = getLocalDateStr(new Date());
+                const recId = `${currentUser.nik}_${todayKey}`;
+                const cached = dbAttendance.find(a => String(a.nik || '').trim().toUpperCase() === String(currentUser.nik || '').trim().toUpperCase() && String(a.date || '').slice(0, 10) === todayKey && a.clockIn === true);
+                if (cached) {
+                    showToast(`Anda sudah Clock In pukul ${cached.clockInTime || 'tercatat'}. Absensi tidak perlu diulang.`, 'success');
+                    return;
+                }
+                try {
+                    const serverRecord = await readAttendanceFromServer(recId);
+                    if (serverRecord?.clockIn === true) {
+                        updateLocalAttendanceRecord(serverRecord);
+                        showToast(`Anda sudah Clock In pukul ${serverRecord.clockInTime || 'tercatat'}. Absensi tidak perlu diulang.`, 'success');
+                        render();
+                        return;
+                    }
+                } catch (err) {
+                    showToast(err?.message || 'Gagal memeriksa absensi di server. Coba lagi.', 'error');
+                    return;
+                }
+            }
 
             const modal = document.getElementById('attendanceModal');
             const titleEl = document.getElementById('modalTitle');
@@ -3750,9 +3882,34 @@
             }
         };
 
-        window.openAttendanceModal = function(mode) {
+        window.openAttendanceModal = async function(mode) {
             if (!currentUser) return;
             currentMode = mode === 'out' ? 'out' : 'in';
+            if (navigator.onLine === false || !cloudSyncEnabled || !db) {
+                showToast('Internet tidak tersedia. Absensi hanya dapat dilakukan saat online.', 'warning');
+                return;
+            }
+            if (currentMode === 'in') {
+                const todayKey = getLocalDateStr(new Date());
+                const recId = `${currentUser.nik}_${todayKey}`;
+                const cached = dbAttendance.find(a => String(a.nik || '').trim().toUpperCase() === String(currentUser.nik || '').trim().toUpperCase() && String(a.date || '').slice(0, 10) === todayKey && a.clockIn === true);
+                if (cached) {
+                    showToast(`Anda sudah Clock In pukul ${cached.clockInTime || 'tercatat'}. Absensi tidak perlu diulang.`, 'success');
+                    return;
+                }
+                try {
+                    const serverRecord = await readAttendanceFromServer(recId);
+                    if (serverRecord?.clockIn === true) {
+                        updateLocalAttendanceRecord(serverRecord);
+                        showToast(`Anda sudah Clock In pukul ${serverRecord.clockInTime || 'tercatat'}. Absensi tidak perlu diulang.`, 'success');
+                        render();
+                        return;
+                    }
+                } catch (err) {
+                    showToast(err?.message || 'Gagal memeriksa absensi di server. Coba lagi.', 'error');
+                    return;
+                }
+            }
 
             const modal = document.getElementById('attendanceModal');
             const titleEl = document.getElementById('modalTitle');
@@ -3956,9 +4113,34 @@
             const isNurse = isNurseUser(currentUser);
             const areaName = currentUser.area || 'Head Office';
 
+            if (navigator.onLine === false || !cloudSyncEnabled || !db) {
+                showToast('Internet terputus. Absensi belum dikirim dan tidak akan disimpan sebagai absensi offline. Sambungkan internet lalu coba kembali.', 'warning');
+                return;
+            }
+
             const activeCtx = getActiveAttendanceForUser(currentUser.nik, currentUser, now);
 
             if (currentMode === 'in') {
+                const serverDocId = `${currentUser.nik}_${nowDateStr}`;
+                let serverRecord = null;
+                try {
+                    serverRecord = await readAttendanceFromServer(serverDocId);
+                } catch (err) {
+                    showToast(err?.message || 'Tidak dapat memverifikasi absensi ke server. Silakan coba lagi.', 'error');
+                    return;
+                }
+                if (serverRecord?.clockIn === true) {
+                    updateLocalAttendanceRecord(serverRecord);
+                    closeAttendanceModal();
+                    showToast(`Anda sudah Clock In pukul ${serverRecord.clockInTime || 'tercatat'}. Absensi tidak dibuat ulang.`, 'success');
+                    render();
+                    return;
+                }
+                if (activeCtx.record && activeCtx.record.clockIn === true && activeCtx.record.clockOut !== true) {
+                    closeAttendanceModal();
+                    showToast(`Anda masih memiliki absensi aktif sejak ${activeCtx.record.clockInTime || 'shift sebelumnya'}. Selesaikan Clock Out terlebih dahulu.`, 'warning');
+                    return;
+                }
                 const shiftSelect = document.getElementById('attendanceShiftSelect');
                 const chosenShift = (getShiftOptionsForUser(currentUser).length > 0 && shiftSelect)
                     ? shiftSelect.value
@@ -3972,6 +4154,13 @@
                 const effectiveChosenShift = assignedRoster?.status === 'work' ? (assignedRoster.shiftType || chosenShift) : chosenShift;
                 const lateMinutes = calculateLateMinutes(nowTimeStr, effectiveChosenShift || 'pagi', isSec, isNurse, areaName);
                 const recId = `${currentUser.nik}_${nowDateStr}`;
+                const alreadyClockedIn = dbAttendance.find(a => String(a.nik || '').trim().toUpperCase() === String(currentUser.nik || '').trim().toUpperCase() && String(a.date || '').slice(0, 10) === nowDateStr && a.clockIn === true);
+                if (alreadyClockedIn) {
+                    closeAttendanceModal();
+                    showToast(`Anda sudah Clock In pukul ${alreadyClockedIn.clockInTime || 'tercatat'}. Absensi tidak dibuat ulang.`, 'warning');
+                    render();
+                    return;
+                }
                 const newRecord = {
                     id: recId,
                     nik: currentUser.nik,
@@ -3997,14 +4186,14 @@
                     ...(effectiveChosenShift ? { shiftType: effectiveChosenShift } : {})
                 };
 
-                const attendanceSaved = await safeSetDoc("attendance", recId, newRecord);
-                if (!attendanceSaved) { showToast('Clock In gagal disimpan ke Firebase. Silakan coba lagi.', 'error'); return; }
-                const existingIdx = dbAttendance.findIndex(a => a.id === recId || (a.nik === currentUser.nik && a.date === nowDateStr));
-                if (existingIdx >= 0) dbAttendance[existingIdx] = newRecord;
-                else dbAttendance.push(newRecord);
-
+                try {
+                    await saveAttendanceOnlineOnly(newRecord);
+                } catch (err) {
+                    showToast(err?.message || 'Absensi gagal dikirim ke server. Periksa internet lalu coba kembali.', 'error');
+                    return;
+                }
                 closeAttendanceModal();
-                showToast(`Clock In berhasil pukul ${nowTimeStr}.`, 'success');
+                showToast(`Clock In berhasil tersimpan di server pukul ${nowTimeStr}.`, 'success');
                 render();
                 return;
             }
@@ -4033,14 +4222,14 @@
             targetRec.clockOutLongitude = Number(currentCoords.lng);
             targetRec.overtimeMinutes = calculateOvertimeMinutes({ ...targetRec, area: areaName, isSecurity: isSec, isNurse });
 
-            const attendanceSaved = await safeSetDoc("attendance", targetRec.id, targetRec);
-            if (!attendanceSaved) { showToast('Clock Out gagal disimpan ke Firebase. Silakan coba lagi.', 'error'); return; }
-            const existingIdx = dbAttendance.findIndex(a => a.id === targetRec.id || (a.nik === targetRec.nik && a.date === targetRec.date));
-            if (existingIdx >= 0) dbAttendance[existingIdx] = targetRec;
-            else dbAttendance.push(targetRec);
-
+            try {
+                await saveAttendanceOnlineOnly(targetRec);
+            } catch (err) {
+                showToast(err?.message || 'Absensi gagal dikirim ke server. Periksa internet lalu coba kembali.', 'error');
+                return;
+            }
             closeAttendanceModal();
-            showToast(`Clock Out berhasil pukul ${nowTimeStr}.`, 'success');
+            showToast(`Clock Out berhasil tersimpan di server pukul ${nowTimeStr}.`, 'success');
             render();
         };
 
@@ -4338,7 +4527,7 @@
                     <div class="bg-white rounded-2xl shadow-sm border p-6 space-y-4">
                         <div class="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b pb-3">
                             <div>
-                                <h3 class="font-bold text-xl text-slate-800"><i class="fa-solid fa-clipboard-check text-blue-600 mr-2"></i> Persetujuan Cuti / Izin / Sakit</h3>
+                                <h3 class="font-bold text-xl text-slate-800"><i class="fa-solid fa-clipboard-check text-blue-600 mr-2"></i> Persetujuan Cuti / Izin / Sakit / Lembur</h3>
                                 <p class="text-xs text-slate-500 mt-0.5">Kelola tanda tangan, ulasan persetujuan, lampiran, dan formulir PDF/cetak.</p>
                             </div>
                             ${isSuper ? `
@@ -4377,7 +4566,7 @@
                                 </thead>
                                 <tbody class="divide-y">
                                     ${visibleLeaves.length === 0
-                                        ? `<tr><td colspan="${isBulkDeleteMode ? 8 : 7}" class="p-6 text-center text-slate-400">Tidak ada data pengajuan cuti/izin/sakit yang sesuai filter.</td></tr>`
+                                        ? `<tr><td colspan="${isBulkDeleteMode ? 8 : 7}" class="p-6 text-center text-slate-400">Tidak ada data pengajuan cuti/izin/sakit/lembur yang sesuai filter.</td></tr>`
                                         : visibleLeaves.map(l => {
                                             const docKey = l.firebaseId || l.id;
                                             const roleKey = l.applicantRole || getApplicantRoleByNik(l.nik, 'staff_hrga');
